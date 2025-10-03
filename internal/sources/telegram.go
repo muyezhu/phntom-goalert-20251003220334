@@ -176,7 +176,9 @@ func (s *SourceTelegram) ParseMessage(ctx context.Context, e tg.Entities, update
 func processMessage(text string, districts district.Districts, now time.Time, b *bot.Bot) error {
 	dedup := make(map[string]*bot.Message)
 	var dedupOrder []string
-	cities := extractCityNames(text)
+	var cities []string
+	var category string
+
 	pubDate := extractPubTime(text)
 
 	err := checkExpired(pubDate, text, now)
@@ -189,15 +191,21 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 		}
 	}
 
-	mlog.Info("Channel message", mlog.String("text", text), mlog.Any("cities", cities))
-	category := ""
-	if strings.Contains(text, "ירי רקטות וטילים") {
+	if strings.Contains(text, "בדקות הקרובות צפויות להתקבל התרעות באזורך") {
+		cities = extractEarlyAlertCities(text)
 		category = "rockets"
-	} else if strings.Contains(text, "חדירת כלי טיס עוין") {
-		category = "uav"
-	} else if strings.Contains(text, "חדירת מחבלים") {
-		category = "infiltration"
+	} else {
+		cities = extractCityNames(text)
+		if strings.Contains(text, "ירי רקטות וטילים") {
+			category = "rockets"
+		} else if strings.Contains(text, "חדירת כלי טיס עוין") {
+			category = "uav"
+		} else if strings.Contains(text, "חדירת מחבלים") {
+			category = "infiltration"
+		}
 	}
+
+	mlog.Info("Channel message", mlog.String("text", text), mlog.Any("cities", cities))
 	instructions := "instructions"
 	if category == "infiltration" || category == "radiological" || category == "biohazard" {
 		instructions = "lockdown"
@@ -235,7 +243,7 @@ func checkExpired(pubDate string, text string, now time.Time) error {
 		return err
 	}
 
-	if parsedPubDate.Add(90 * time.Second).Before(now) {
+	if parsedPubDate.Add(5 * time.Minute).Before(now) {
 		mlog.Error("Expired telegram message", mlog.Any("Message", text), mlog.Any("ParsedPubDate", parsedPubDate))
 		return errors.New("expired telegram message " + text)
 	}
@@ -301,4 +309,28 @@ func extractPubTime(text string) string {
 		}
 	}
 	return ""
+}
+
+func extractEarlyAlertCities(text string) []string {
+	var cities []string
+	lines := strings.Split(text, "\n")
+	startParsing := false
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if !startParsing && strings.HasPrefix(line, "אזור") {
+			startParsing = true
+		}
+		if !startParsing {
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "אזור") {
+			continue
+		}
+		// Split the line by comma and add each city to the list
+		citiesInLine := strings.Split(line, ", ")
+		for _, city := range citiesInLine {
+			cities = append(cities, strings.TrimSpace(city))
+		}
+	}
+	return cities
 }
