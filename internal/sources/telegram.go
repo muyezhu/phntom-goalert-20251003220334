@@ -24,6 +24,8 @@ import (
 // Regular expression to match city names followed by duration in parentheses
 var extractCityNamesRe = regexp.MustCompile(`\n(.*?) *\((\d+ שניות|מיידי)\)`)
 var extractPubTimeRe = regexp.MustCompile(`\((\d{1,2}/\d{1,2}/\d{4})\) (\d{1,2}:\d{2})`)
+// Regular expression to match early alert format
+var extractEarlyAlertRe = regexp.MustCompile(`🚨 עדכון \((\d{1,2}/\d{1,2}/\d{4})\) (\d{1,2}:\d{2})\n\nבדקות הקרובות צפויות להתקבל התרעות באזורך`)
 
 type SourceTelegram struct {
 	Bot    *bot.Bot
@@ -176,10 +178,29 @@ func (s *SourceTelegram) ParseMessage(ctx context.Context, e tg.Entities, update
 func processMessage(text string, districts district.Districts, now time.Time, b *bot.Bot) error {
 	dedup := make(map[string]*bot.Message)
 	var dedupOrder []string
-	cities := extractCityNames(text)
-	pubDate := extractPubTime(text)
+	
+	// Check if this is an early alert message
+	isEarlyAlert := extractEarlyAlertRe.MatchString(text)
+	var cities []string
+	var pubDate string
+	
+	if isEarlyAlert {
+		// For early alerts, extract cities differently and get the time from the early alert format
+		cities = extractEarlyAlertCities(text)
+		pubDate = extractEarlyAlertTime(text)
+	} else {
+		// Regular alert processing
+		cities = extractCityNames(text)
+		pubDate = extractPubTime(text)
+	}
 
-	err := checkExpired(pubDate, text, now)
+	// For early alerts, use 5 minute expiry, otherwise use default 90 seconds
+	expiryDuration := 90 * time.Second
+	if isEarlyAlert {
+		expiryDuration = 5 * time.Minute
+	}
+	
+	err := checkExpiredWithDuration(pubDate, text, now, expiryDuration)
 	if err != nil {
 		if strings.Contains(text, "האירוע הסתיים") {
 			msg := bot.NewMessage("uav_event_over", "", 0, "")
@@ -191,7 +212,10 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 
 	mlog.Info("Channel message", mlog.String("text", text), mlog.Any("cities", cities))
 	category := ""
-	if strings.Contains(text, "ירי רקטות וטילים") {
+	if isEarlyAlert {
+		// Early alerts are treated as rocket alerts
+		category = "rockets"
+	} else if strings.Contains(text, "ירי רקטות וטילים") {
 		category = "rockets"
 	} else if strings.Contains(text, "חדירת כלי טיס עוין") {
 		category = "uav"
@@ -227,6 +251,10 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 }
 
 func checkExpired(pubDate string, text string, now time.Time) error {
+	return checkExpiredWithDuration(pubDate, text, now, 90*time.Second)
+}
+
+func checkExpiredWithDuration(pubDate string, text string, now time.Time, expiryDuration time.Duration) error {
 	location, _ := time.LoadLocation("Asia/Jerusalem")
 	// currentDate := time.Now().In(location).Format("2006-01-02") // Not needed anymore as date is in pubDate
 	parsedPubDate, err := time.ParseInLocation("02/01/2006 15:04", pubDate, location)
@@ -235,8 +263,8 @@ func checkExpired(pubDate string, text string, now time.Time) error {
 		return err
 	}
 
-	if parsedPubDate.Add(90 * time.Second).Before(now) {
-		mlog.Error("Expired telegram message", mlog.Any("Message", text), mlog.Any("ParsedPubDate", parsedPubDate))
+	if parsedPubDate.Add(expiryDuration).Before(now) {
+		mlog.Error("Expired telegram message", mlog.Any("Message", text), mlog.Any("ParsedPubDate", parsedPubDate), mlog.Any("ExpiryDuration", expiryDuration))
 		return errors.New("expired telegram message " + text)
 	}
 	return nil
@@ -301,4 +329,69 @@ func extractPubTime(text string) string {
 		}
 	}
 	return ""
+}
+
+// extractEarlyAlertTime extracts the publication time from early alert messages
+func extractEarlyAlertTime(text string) string {
+	res := extractEarlyAlertRe.FindStringSubmatch(text)
+	if len(res) == 3 { // Expect 3 parts: full match, date (DD/MM/YYYY), and time (HH:MM)
+		dateParts := strings.Split(res[1], "/")
+		if len(dateParts) == 3 {
+			day := dateParts[0]
+			month := dateParts[1]
+			year := dateParts[2]
+
+			if len(day) == 1 {
+				day = "0" + day
+			}
+			if len(month) == 1 {
+				month = "0" + month
+			}
+			formattedDate := fmt.Sprintf("%s/%s/%s", day, month, year)
+			return formattedDate + " " + res[2] // Combine formatted date and time
+		}
+	}
+	return ""
+}
+
+// extractEarlyAlertCities extracts city names from early alert messages
+func extractEarlyAlertCities(text string) []string {
+	var cities []string
+	
+	// Find the section after "אזור" headers
+	lines := strings.Split(text, "\n")
+	currentlyInCityList := false
+	
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		
+		// Skip empty lines
+		if line == "" {
+			continue
+		}
+		
+		// Check if this is a region header (starts with "אזור")
+		if strings.HasPrefix(line, "אזור") {
+			currentlyInCityList = true
+			continue
+		}
+		
+		// If we're in a city list and the line doesn't start with emoji or special characters
+		if currentlyInCityList && !strings.HasPrefix(line, "🚨") && !strings.HasPrefix(line, "בדקות") && 
+		   !strings.HasPrefix(line, "עליך") && !strings.HasPrefix(line, "במקרה") {
+			// This line contains city names separated by commas
+			cityList := strings.Split(line, ",")
+			for _, city := range cityList {
+				city = strings.TrimSpace(city)
+				if city != "" {
+					cities = append(cities, city)
+				}
+			}
+		} else if currentlyInCityList && (strings.HasPrefix(line, "🚨") || strings.HasPrefix(line, "בדקות")) {
+			// We've reached the end of city listings
+			currentlyInCityList = false
+		}
+	}
+	
+	return cities
 }
