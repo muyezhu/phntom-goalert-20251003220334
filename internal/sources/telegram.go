@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"fmt" // Added for formatting
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/examples"
 	"github.com/gotd/td/telegram"
@@ -18,7 +19,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"fmt" // Added for formatting
 )
 
 // Regular expression to match city names followed by duration in parentheses
@@ -191,7 +191,7 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 
 	mlog.Info("Channel message", mlog.String("text", text), mlog.Any("cities", cities))
 	category := ""
-	if strings.Contains(text, "ירי רקטות וטילים") {
+	if strings.Contains(text, "ירי רקטות וטילים") || isEarlyAlertMessage(text) {
 		category = "rockets"
 	} else if strings.Contains(text, "חדירת כלי טיס עוין") {
 		category = "uav"
@@ -269,15 +269,27 @@ func (s *SourceTelegram) Run() {
 }
 
 func extractCityNames(text string) []string {
-	// Find all matches
 	matches := extractCityNamesRe.FindAllStringSubmatch(text, -1)
+	seen := make(map[string]struct{})
 	var cities []string
 	for _, match := range matches {
 		if len(match) > 1 {
-			// Add the city name to the list
-			cities = append(cities, match[1])
+			city := strings.TrimSpace(match[1])
+			if city == "" {
+				continue
+			}
+			if _, exists := seen[city]; exists {
+				continue
+			}
+			seen[city] = struct{}{}
+			cities = append(cities, city)
 		}
 	}
+
+	if len(cities) == 0 && isEarlyAlertMessage(text) {
+		return extractEarlyAlertCityNames(text)
+	}
+
 	return cities
 }
 
@@ -301,4 +313,52 @@ func extractPubTime(text string) string {
 		}
 	}
 	return ""
+}
+
+func isEarlyAlertMessage(text string) bool {
+	normalized := strings.TrimSpace(text)
+	if strings.HasPrefix(normalized, "🚨 עדכון") && strings.Contains(normalized, "בדקות הקרובות") {
+		return true
+	}
+	return false
+}
+
+func extractEarlyAlertCityNames(text string) []string {
+	lines := strings.Split(text, "\n")
+	var cities []string
+	seen := make(map[string]struct{})
+	inArea := false
+
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			inArea = false
+			continue
+		}
+
+		if strings.HasPrefix(line, "אזור ") {
+			inArea = true
+			continue
+		}
+
+		if !inArea {
+			continue
+		}
+
+		parts := strings.Split(line, ",")
+		for _, part := range parts {
+			city := strings.TrimSpace(part)
+			city = strings.Trim(city, " .")
+			if city == "" {
+				continue
+			}
+			if _, exists := seen[city]; exists {
+				continue
+			}
+			seen[city] = struct{}{}
+			cities = append(cities, city)
+		}
+	}
+
+	return cities
 }

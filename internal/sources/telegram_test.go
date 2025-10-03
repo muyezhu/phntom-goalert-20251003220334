@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/tg"
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/phntom/goalert/internal/bot"
 	"github.com/phntom/goalert/internal/district"
-	"github.com/gotd/td/tg"
 )
 
 func Test_processMessage(t *testing.T) {
@@ -116,6 +116,25 @@ func Test_processMessage(t *testing.T) {
 היכנסו למרחב המוגן ושהו בו למשך 10 דקות.
 להנחיות המלאות - https://www.oref.org.il/heb/life-saving-guidelines/rocket-and-missile-attacks`,
 			wantErr: true,
+		},
+		{
+			name: "Early alert message handled as rockets",
+			// Message time: (01/06/2025) 16:47 IDT (13:47 UTC)
+			// "now" is 30 seconds after message time.
+			now: time.Date(2025, 6, 1, 13, 47, 30, 0, time.UTC),
+			text: `🚨 עדכון (1/6/2025) 16:47
+
+בדקות הקרובות צפויות להתקבל התרעות באזורך
+עליך לשפר את מיקומך למיגון המיטבי בקרבתך. במקרה של קבלת התרעה, יש להיכנס למרחב המוגן ולשהות בו 10 דקות.
+
+אזור דן
+אור יהודה, בני ברק, בת ים
+
+אזור השפלה
+לוד, רמלה
+
+היכנסו למרחב המוגן ושהו בו למשך 10 דקות.`,
+			wantErr: false,
 		},
 	}
 
