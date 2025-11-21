@@ -31,6 +31,9 @@ type SourceTelegram struct {
 	gaps   *updates.Manager
 }
 
+// CreatePostTestHook is a test hook for intercepting post creation in tests.
+var CreatePostTestHook func(postToCreate *model.Post) bool
+
 func (s *SourceTelegram) Register() {
 	d := tg.NewUpdateDispatcher()
 	gaps := updates.New(updates.Config{
@@ -137,8 +140,8 @@ func (s *SourceTelegram) ParseMessage(ctx context.Context, e tg.Entities, update
 			targetChannelName := fmt.Sprintf("telegram-%d", channelId.ChannelID)
 			var targetMattermostChannelID string
 
-			if s.Bot != nil && s.Bot.Client != nil && s.Bot.channels != nil {
-				for _, ch := range s.Bot.channels {
+			if s.Bot != nil && s.Bot.Client != nil && s.Bot.GetChannels() != nil {
+				for _, ch := range s.Bot.GetChannels() {
 					if ch.Name == targetChannelName {
 						targetMattermostChannelID = ch.Id
 						break
@@ -156,12 +159,12 @@ func (s *SourceTelegram) ParseMessage(ctx context.Context, e tg.Entities, update
 				if CreatePostTestHook != nil && CreatePostTestHook(&post) {
 					// Test hook handled the post, do nothing further for this branch.
 				} else {
-					if _, err := s.Bot.Client.CreatePost(context.Background(), &post); err != nil {
+					if _, _, err := s.Bot.Client.CreatePost(context.Background(), &post); err != nil {
 						mlog.Error("Failed to send message to specific Mattermost channel", mlog.String("channelId", targetMattermostChannelID), mlog.Err(err))
 					}
 				}
 			} else {
-				mlog.Warn("Could not find corresponding Mattermost channel for Telegram channel ID", mlog.Int64("telegramChannelId", channelId.ChannelID), mlog.String("assumedName", targetChannelName))
+				mlog.Warn("Could not find corresponding Mattermost channel for Telegram channel ID", mlog.Int("telegramChannelId", channelId.ChannelID), mlog.String("assumedName", targetChannelName))
 				// Fallback or error: Potentially send to a default channel or log that the specific channel was not found.
 				// For now, it just logs. If general broadcast is desired as fallback, s.Bot.DirectMessage could be called.
 				// However, the requirement is "send back to the same channel".
@@ -176,10 +179,20 @@ func (s *SourceTelegram) ParseMessage(ctx context.Context, e tg.Entities, update
 func processMessage(text string, districts district.Districts, now time.Time, b *bot.Bot) error {
 	dedup := make(map[string]*bot.Message)
 	var dedupOrder []string
-	cities := extractCityNames(text)
+	var cities []string
+	var category string
+
+	isEarlyAlert := false
+	expiryDuration := 90 * time.Second
+	// Check for early alert messages
+	if strings.Contains(text, "בדקות הקרובות צפויות להתקבל התרעות באזורך") {
+		isEarlyAlert = true
+		expiryDuration = 5 * time.Minute
+	}
+
 	pubDate := extractPubTime(text)
 
-	err := checkExpired(pubDate, text, now)
+	err := checkExpiredWithDuration(pubDate, text, now, expiryDuration)
 	if err != nil {
 		if strings.Contains(text, "האירוע הסתיים") {
 			msg := bot.NewMessage("uav_event_over", "", 0, "")
@@ -189,15 +202,21 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 		}
 	}
 
-	mlog.Info("Channel message", mlog.String("text", text), mlog.Any("cities", cities))
-	category := ""
-	if strings.Contains(text, "ירי רקטות וטילים") {
+	if isEarlyAlert {
+		cities = extractEarlyAlertCities(text)
 		category = "rockets"
-	} else if strings.Contains(text, "חדירת כלי טיס עוין") {
-		category = "uav"
-	} else if strings.Contains(text, "חדירת מחבלים") {
-		category = "infiltration"
+	} else {
+		cities = extractCityNames(text)
+		if strings.Contains(text, "ירי רקטות וטילים") {
+			category = "rockets"
+		} else if strings.Contains(text, "חדירת כלי טיס עוין") {
+			category = "uav"
+		} else if strings.Contains(text, "חדירת מחבלים") {
+			category = "infiltration"
+		}
 	}
+
+	mlog.Info("Channel message", mlog.String("text", text), mlog.Any("cities", cities))
 	instructions := "instructions"
 	if category == "infiltration" || category == "radiological" || category == "biohazard" {
 		instructions = "lockdown"
@@ -226,7 +245,12 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 	return nil
 }
 
+// Maintain backward compatibility with existing tests.
 func checkExpired(pubDate string, text string, now time.Time) error {
+	return checkExpiredWithDuration(pubDate, text, now, 90*time.Second)
+}
+
+func checkExpiredWithDuration(pubDate string, text string, now time.Time, expiryDuration time.Duration) error {
 	location, _ := time.LoadLocation("Asia/Jerusalem")
 	// currentDate := time.Now().In(location).Format("2006-01-02") // Not needed anymore as date is in pubDate
 	parsedPubDate, err := time.ParseInLocation("02/01/2006 15:04", pubDate, location)
@@ -235,8 +259,8 @@ func checkExpired(pubDate string, text string, now time.Time) error {
 		return err
 	}
 
-	if parsedPubDate.Add(90 * time.Second).Before(now) {
-		mlog.Error("Expired telegram message", mlog.Any("Message", text), mlog.Any("ParsedPubDate", parsedPubDate))
+	if parsedPubDate.Add(expiryDuration).Before(now) {
+		mlog.Error("Expired telegram message", mlog.Any("Message", text), mlog.Any("ParsedPubDate", parsedPubDate), mlog.Any("ExpiryDuration", expiryDuration))
 		return errors.New("expired telegram message " + text)
 	}
 	return nil
@@ -301,4 +325,23 @@ func extractPubTime(text string) string {
 		}
 	}
 	return ""
+}
+
+func extractEarlyAlertCities(text string) []string {
+	var cities []string
+	regions := strings.Split(text, "\n\n")
+	for _, region := range regions {
+		parts := strings.Split(region, "\n")
+		if len(parts) != 2 { // Should have Region Name + Cities
+			continue
+		}
+		citiesLine := parts[1]
+
+		// Split the line by comma and add each city to the list
+		citiesInLine := strings.Split(citiesLine, ", ")
+		for _, city := range citiesInLine {
+			cities = append(cities, strings.TrimSpace(city))
+		}
+	}
+	return cities
 }

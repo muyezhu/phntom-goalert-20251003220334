@@ -325,3 +325,11 @@ func (b *Bot) DirectMessage(post *model.Post, language config.Language) {
 		}
 	}
 }
+
+func (b *Bot) GetChannels() []*model.Channel {
+	return b.channels
+}
+
+func (b *Bot) SetChannels(channels []*model.Channel) {
+	b.channels = channels
+}
